@@ -1,0 +1,20 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Entornos virtuales
+.venv/
+venv/
+ENV/
+
+# Caché local de pósters descargados y preferencias locales sensibles (API keys)
+data/cache_posters/*.jpg
+data/cache_posters/*.png
+data/preferencias_usuario.json
+
+# Archivos del sistema operativo / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
