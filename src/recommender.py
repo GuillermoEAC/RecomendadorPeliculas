@@ -2,9 +2,9 @@
 Motor de Recomendación de Películas basado en Machine Learning (Filtrado Basado en Contenido).
 Utiliza vectorización TF-IDF (Term Frequency - Inverse Document Frequency) y
 Similitud del Coseno (scikit-learn) combinando:
-  1. Género seleccionado por el usuario.
-  2. Preferencias explícitas de actor y país de origen.
-  3. Perfil vectorial histórico (centroide) de películas marcadas con "Me gusta".
+1. Género seleccionado por el usuario.
+2. Preferencias explícitas de actor y país de origen.
+3. Perfil vectorial histórico estilo Rocchio (centroide positivo de "Me gusta" y rechazo de "No me gusta").
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 
@@ -32,6 +32,8 @@ SPANISH_STOPWORDS: Set[str] = {
     "su", "sus", "tambien", "tanto", "te", "tiene", "todo", "todos", "tras",
     "tu", "tus", "un", "una", "unas", "uno", "unos", "y", "ya",
 }
+
+COMBINED_STOPWORDS: Set[str] = SPANISH_STOPWORDS | {w.lower() for w in ENGLISH_STOP_WORDS}
 
 
 def normalize_text(text: str) -> str:
@@ -50,9 +52,9 @@ def make_entity_token(prefix: str, value: str) -> str:
 
 
 def clean_free_text(text: str) -> str:
-    """Normaliza texto libre (sinopsis/keywords) removiendo palabras vacías en español."""
+    """Normaliza texto libre (sinopsis/keywords) removiendo palabras vacías en español e inglés."""
     words = normalize_text(text).split()
-    filtered = [w for w in words if len(w) > 2 and w not in SPANISH_STOPWORDS]
+    filtered = [w for w in words if len(w) > 2 and w not in COMBINED_STOPWORDS]
     return " ".join(filtered)
 
 
@@ -66,6 +68,7 @@ class RecommendationResult:
     cosine_likes: float  # Similitud del coseno respecto al perfil de "Me gusta"
     reasons: List[str] = field(default_factory=list)
     most_similar_liked: Optional[Tuple[str, float]] = None
+    cosine_dislikes: float = 0.0  # Similitud del coseno respecto a películas rechazadas
 
     @property
     def percentage(self) -> int:
@@ -187,16 +190,38 @@ class MovieRecommender:
             return 0
         return len(self.vectorizer.vocabulary_)
 
+    def get_similar_movies(
+        self, movie_id: int, top_n: int = 3
+    ) -> List[Tuple[Dict[str, Any], float]]:
+        """Devuelve las top_n películas más similares por coseno TF-IDF excluyendo la propia película."""
+        if self.item_similarity_matrix is None or int(movie_id) not in self._id_to_index:
+            return []
+
+        idx = self._id_to_index[int(movie_id)]
+        sims = self.item_similarity_matrix[idx]
+        ranked_indices = np.argsort(sims)[::-1]
+
+        results: List[Tuple[Dict[str, Any], float]] = []
+        for other_idx in ranked_indices:
+            if int(other_idx) == idx:
+                continue
+            results.append((self.movies[int(other_idx)], float(sims[other_idx])))
+            if len(results) >= top_n:
+                break
+        return results
+
     def recommend(
         self,
         genre: str = "",
         actor: str = "",
         country: str = "",
         liked_ids: Optional[Set[int]] = None,
+        disliked_ids: Optional[Set[int]] = None,
         top_n: int = 10,
         strict_genre: bool = True,
         strict_filters: bool = False,
         exclude_liked: bool = True,
+        exclude_disliked: bool = True,
     ) -> List[RecommendationResult]:
         """
         Genera una lista ordenada de recomendaciones usando TF-IDF y Similitud del Coseno.
@@ -206,15 +231,22 @@ class MovieRecommender:
             actor: Actor preferido seleccionado o escrito (opcional).
             country: País de origen preferido (opcional).
             liked_ids: IDs de películas previamente marcadas con 'Me gusta'.
+            disliked_ids: IDs de películas marcadas con 'No me gusta' (penalización Rocchio).
             top_n: Número máximo de películas a recomendar.
             strict_genre: Si es True y se eligió un género concreto, filtra a películas de ese género.
             strict_filters: Si es True, exige además coincidencia estricta en país/actor cuando se indiquen.
             exclude_liked: Si es True, no repite en recomendaciones las películas ya marcadas con 'Me gusta'.
+            exclude_disliked: Si es True, excluye directamente las películas marcadas con 'No me gusta'.
         """
         if not self.movies or self.tfidf_matrix is None:
             return []
 
         liked_set = {int(i) for i in (liked_ids or set()) if int(i) in self._id_to_index}
+        disliked_set = {
+            int(i)
+            for i in (disliked_ids or set())
+            if int(i) in self._id_to_index and int(i) not in liked_set
+        }
 
         genre_clean = genre.strip() if genre else ""
         if genre_clean.lower() in ("todos", "cualquiera"):
@@ -239,7 +271,7 @@ class MovieRecommender:
         else:
             query_sims = np.zeros(len(self.movies), dtype=float)
 
-        # 2. Similitud del coseno contra el centroide histórico de "Me gusta" (Rocchio User Profile)
+        # 2. Similitud del coseno contra el centroide histórico de "Me gusta" (Rocchio positivo)
         liked_indices = [self._id_to_index[mid] for mid in sorted(liked_set)]
         has_likes = len(liked_indices) > 0
         if has_likes:
@@ -249,13 +281,22 @@ class MovieRecommender:
         else:
             likes_sims = np.zeros(len(self.movies), dtype=float)
 
+        # 3. Similitud del coseno contra el centroide de "No me gusta" (Rocchio negativo)
+        disliked_indices = [self._id_to_index[mid] for mid in sorted(disliked_set)]
+        has_dislikes = len(disliked_indices) > 0
+        if has_dislikes:
+            disliked_vectors = self.tfidf_matrix[disliked_indices]
+            neg_centroid = np.asarray(disliked_vectors.mean(axis=0))
+            dislikes_sims = cosine_similarity(self.tfidf_matrix, neg_centroid).ravel()
+        else:
+            dislikes_sims = np.zeros(len(self.movies), dtype=float)
+
         # Pesos adaptativos según qué información proporcionó el usuario
         has_specific_prefs = bool(actor_clean or country_clean)
         if has_explicit_query and has_likes:
             if has_specific_prefs:
                 w_query, w_likes = 0.62, 0.38
             else:
-                # Si solo seleccionó género, damos mayor protagonismo a su historial de "Me gusta"
                 w_query, w_likes = 0.40, 0.60
         elif has_explicit_query:
             w_query, w_likes = 1.0, 0.0
@@ -288,6 +329,8 @@ class MovieRecommender:
             mid = int(movie["id"])
             if exclude_liked and mid in liked_set:
                 continue
+            if exclude_disliked and mid in disliked_set:
+                continue
 
             movie_genres_norm = [normalize_text(g) for g in movie.get("generos", [])]
             movie_country_norm = normalize_text(movie.get("pais", ""))
@@ -315,24 +358,38 @@ class MovieRecommender:
                     continue
 
             cos_q = float(query_sims[idx])
-            cos_l = float(likes_sims[idx])
+
+            # Evitar fuga de similitud (data leakage) cuando exclude_liked=False
+            if has_likes and not exclude_liked and mid in liked_set:
+                other_liked = [i for i in liked_indices if i != idx]
+                if other_liked:
+                    loo_centroid = np.asarray(self.tfidf_matrix[other_liked].mean(axis=0))
+                    cos_l = float(
+                        cosine_similarity(self.tfidf_matrix[idx], loo_centroid).ravel()[0]
+                    )
+                else:
+                    cos_l = 0.0
+            else:
+                cos_l = float(likes_sims[idx])
+
+            cos_dis = float(dislikes_sims[idx]) if has_dislikes else 0.0
             raw_ml = (w_query * cos_q) + (w_likes * cos_l)
 
-            # Bonificaciones suaves de coherencia con preferencias explícitas + desempate por calidad
+            # Bonificaciones calibradas (techo máximo 0.22 para no saturar el score ML)
             bonus = 0.0
             reasons: List[str] = []
 
             if genre_match:
                 reasons.append(f"Género seleccionado: {genre_clean}")
-                bonus += 0.08
+                bonus += 0.04
 
             if actor_match_name:
                 reasons.append(f"Actúa tu actor elegido: {actor_match_name}")
-                bonus += 0.22
+                bonus += 0.09
 
             if country_match:
                 reasons.append(f"País elegido: {movie.get('pais')}")
-                bonus += 0.15
+                bonus += 0.06
 
             # Encontrar la película marcada con "Me gusta" más parecida según similitud del coseno
             best_liked_info: Optional[Tuple[str, float]] = None
@@ -360,7 +417,7 @@ class MovieRecommender:
                     reasons.append(
                         f"Actor de tus favoritas: {shared_liked_actors[0]}"
                     )
-                    bonus += 0.08
+                    bonus += 0.04
 
                 if (
                     not country_match
@@ -369,31 +426,38 @@ class MovieRecommender:
                     reasons.append(
                         f"País afín a tus gustos: {movie.get('pais')}"
                     )
-                    bonus += 0.04
+                    bonus += 0.02
 
                 dir_norm = normalize_text(movie.get("director", ""))
                 if dir_norm and dir_norm in liked_directors:
                     reasons.append(
                         f"Mismo director que te gustó: {movie.get('director')}"
                     )
-                    bonus += 0.05
+                    bonus += 0.03
 
                 if best_liked_info and best_liked_info[1] >= 0.12:
                     reasons.append(
                         f"Similar a «{best_liked_info[0]}» (coseno: {best_liked_info[1]:.2f})"
                     )
 
+            bonus = min(bonus, 0.22)
             rating = float(movie.get("puntuacion", 7.0) or 7.0)
-            rating_tiebreaker = (rating / 10.0) * 0.06
+            rating_tiebreaker = (rating / 10.0) * 0.04
+
+            # Penalización Rocchio si el candidato se parece a películas marcadas con "No me gusta"
+            dislike_penalty = 0.22 * cos_dis if has_dislikes else 0.0
+            if has_dislikes and cos_dis >= 0.25:
+                reasons.append(f"Penalizada por similitud con rechazadas (-{dislike_penalty:.2f})")
 
             # Escalamiento del score para reflejar compatibilidad intuitiva manteniendo el orden ML
             if not has_explicit_query and not has_likes:
-                final_score = rating / 10.0
+                base_score = (rating / 10.0) - dislike_penalty
+                final_score = min(0.99, max(0.05, base_score))
                 reasons.append(f"Destacada del catálogo (★ {rating:.1f})")
             else:
-                # En espacios TF-IDF dispersos, cosenos de 0.35-0.65 ya representan alta similitud
-                scaled_ml = min(raw_ml * 1.45, 0.80)
-                final_score = min(0.99, scaled_ml + bonus + rating_tiebreaker)
+                scaled_ml = min(raw_ml * 1.45, 0.76)
+                raw_final = scaled_ml + bonus + rating_tiebreaker - dislike_penalty
+                final_score = min(0.99, max(0.05, raw_final))
                 if not reasons:
                     reasons.append(
                         f"Afinidad temática TF-IDF (coseno: {max(cos_q, cos_l):.2f})"
@@ -407,13 +471,14 @@ class MovieRecommender:
                     cosine_likes=cos_l,
                     reasons=reasons,
                     most_similar_liked=best_liked_info,
+                    cosine_dislikes=cos_dis,
                 )
             )
 
         candidates.sort(
             key=lambda r: (
                 r.affinity_score,
-                r.cosine_query + r.cosine_likes,
+                r.cosine_query + r.cosine_likes - r.cosine_dislikes,
                 float(r.movie.get("puntuacion", 0)),
             ),
             reverse=True,

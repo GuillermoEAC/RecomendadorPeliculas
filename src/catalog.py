@@ -1,6 +1,6 @@
 """
 Módulo de gestión del catálogo local de películas y persistencia de preferencias del usuario.
-Maneja la carga/guardado de películas, filtros disponibles e historial de "Me gusta".
+Maneja la carga/guardado de películas, filtros disponibles, "Me gusta", "No me gusta" y lista "Por ver".
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ class MovieCatalog:
         self.movies: List[Dict[str, Any]] = []
         self._movies_by_id: Dict[int, Dict[str, Any]] = {}
         self.liked_ids: Set[int] = set()
+        self.disliked_ids: Set[int] = set()
+        self.watchlist_ids: Set[int] = set()
         self.tmdb_api_key: str = os.environ.get("TMDB_API_KEY", "").strip()
 
         self.load_movies()
@@ -58,7 +60,7 @@ class MovieCatalog:
             json.dump(self.movies, f, ensure_ascii=False, indent=2)
 
     def load_preferences(self) -> None:
-        """Carga el historial de películas marcadas con 'Me gusta' y ajustes opcionales."""
+        """Carga el historial de 'Me gusta', 'No me gusta', lista 'Por ver' y ajustes."""
         if not self.prefs_path.exists():
             self.save_preferences()
             return
@@ -70,17 +72,31 @@ class MovieCatalog:
             self.liked_ids = {
                 int(mid) for mid in raw_likes if int(mid) in self._movies_by_id
             }
+            raw_dislikes = data.get("disliked_ids", [])
+            self.disliked_ids = {
+                int(mid)
+                for mid in raw_dislikes
+                if int(mid) in self._movies_by_id and int(mid) not in self.liked_ids
+            }
+            raw_watchlist = data.get("watchlist_ids", [])
+            self.watchlist_ids = {
+                int(mid) for mid in raw_watchlist if int(mid) in self._movies_by_id
+            }
             saved_key = str(data.get("tmdb_api_key", "")).strip()
             if saved_key and not self.tmdb_api_key:
                 self.tmdb_api_key = saved_key
         except (json.JSONDecodeError, OSError, ValueError):
             self.liked_ids = set()
+            self.disliked_ids = set()
+            self.watchlist_ids = set()
 
     def save_preferences(self) -> None:
         """Guarda las preferencias del usuario en disco."""
         self.prefs_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "liked_ids": sorted(self.liked_ids),
+            "disliked_ids": sorted(self.disliked_ids),
+            "watchlist_ids": sorted(self.watchlist_ids),
             "tmdb_api_key": self.tmdb_api_key,
         }
         with open(self.prefs_path, "w", encoding="utf-8") as f:
@@ -96,7 +112,7 @@ class MovieCatalog:
 
     def toggle_like(self, movie_id: int) -> bool:
         """Alterna el estado 'Me gusta' de una película y persiste el cambio.
-        Retorna True si quedó marcada con 'Me gusta', False en caso contrario.
+        Si se activa 'Me gusta', se remueve automáticamente de 'No me gusta'.
         """
         mid = int(movie_id)
         if mid in self.liked_ids:
@@ -105,6 +121,7 @@ class MovieCatalog:
         else:
             if mid in self._movies_by_id:
                 self.liked_ids.add(mid)
+                self.disliked_ids.discard(mid)
                 liked = True
             else:
                 liked = False
@@ -115,6 +132,58 @@ class MovieCatalog:
         """Limpia todas las películas marcadas con 'Me gusta'."""
         self.liked_ids.clear()
         self.save_preferences()
+
+    def is_disliked(self, movie_id: int) -> bool:
+        """Indica si el usuario marcó esta película con 'No me gusta'."""
+        return int(movie_id) in self.disliked_ids
+
+    def toggle_dislike(self, movie_id: int) -> bool:
+        """Alterna el estado 'No me gusta' y lo mantiene mutuamente excluyente con 'Me gusta'."""
+        mid = int(movie_id)
+        if mid in self.disliked_ids:
+            self.disliked_ids.remove(mid)
+            disliked = False
+        else:
+            if mid in self._movies_by_id:
+                self.disliked_ids.add(mid)
+                self.liked_ids.discard(mid)
+                disliked = True
+            else:
+                disliked = False
+        self.save_preferences()
+        return disliked
+
+    def clear_dislikes(self) -> None:
+        """Limpia todas las películas marcadas con 'No me gusta'."""
+        self.disliked_ids.clear()
+        self.save_preferences()
+
+    def is_in_watchlist(self, movie_id: int) -> bool:
+        """Indica si la película está en la lista 'Por ver'."""
+        return int(movie_id) in self.watchlist_ids
+
+    def toggle_watchlist(self, movie_id: int) -> bool:
+        """Alterna la presencia de una película en la lista 'Por ver'."""
+        mid = int(movie_id)
+        if mid in self.watchlist_ids:
+            self.watchlist_ids.remove(mid)
+            added = False
+        else:
+            if mid in self._movies_by_id:
+                self.watchlist_ids.add(mid)
+                added = True
+            else:
+                added = False
+        self.save_preferences()
+        return added
+
+    def get_watchlist_movies(self) -> List[Dict[str, Any]]:
+        """Devuelve las películas guardadas en la lista 'Por ver'."""
+        return [
+            self._movies_by_id[mid]
+            for mid in sorted(self.watchlist_ids)
+            if mid in self._movies_by_id
+        ]
 
     def get_liked_movies(self) -> List[Dict[str, Any]]:
         """Devuelve la lista de objetos de películas marcadas con 'Me gusta'."""
@@ -159,6 +228,7 @@ class MovieCatalog:
         genre: str = "",
         country: str = "",
         only_liked: bool = False,
+        only_watchlist: bool = False,
     ) -> List[Dict[str, Any]]:
         """Busca películas en el catálogo aplicando filtros rápidos."""
         q = text.strip().lower()
@@ -167,7 +237,10 @@ class MovieCatalog:
 
         results: List[Dict[str, Any]] = []
         for movie in self.movies:
-            if only_liked and int(movie["id"]) not in self.liked_ids:
+            mid = int(movie["id"])
+            if only_liked and mid not in self.liked_ids:
+                continue
+            if only_watchlist and mid not in self.watchlist_ids:
                 continue
 
             if g_filter and g_filter not in ("todos", "cualquiera"):

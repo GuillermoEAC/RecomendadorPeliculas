@@ -54,7 +54,13 @@ class MovieRecommenderApp(ctk.CTk):
         self.tmdb = TMDBService(api_key=self.catalog.tmdb_api_key)
 
         # Mantener referencias a CTkImage para evitar recolección de basura en Tkinter
-        self._image_refs: List[ctk.CTkImage] = []
+        self._image_refs: Dict[str, List[ctk.CTkImage]] = {
+            "recs": [],
+            "catalog": [],
+            "favs": [],
+            "modal": [],
+        }
+        self._search_after_id: Optional[str] = None
 
         # Variables de control en el panel lateral
         genres = self.catalog.get_all_genres()
@@ -64,6 +70,7 @@ class MovieRecommenderApp(ctk.CTk):
         self.var_country = ctk.StringVar(value="Cualquiera")
         self.var_strict_genre = ctk.BooleanVar(value=True)
         self.var_exclude_liked = ctk.BooleanVar(value=True)
+        self.var_strict_filters = ctk.BooleanVar(value=False)
         self.var_top_n = ctk.StringVar(value="8")
 
         # Variables del explorador de catálogo
@@ -237,6 +244,15 @@ class MovieRecommenderApp(ctk.CTk):
 
         ctk.CTkSwitch(
             opts_frame,
+            text="Exigir actor/país exactos (estricto)",
+            variable=self.var_strict_filters,
+            progress_color=ACCENT_PRIMARY,
+            font=ctk.CTkFont(size=12),
+            command=self.refresh_recommendations,
+        ).pack(anchor="w", padx=12, pady=(2, 6))
+
+        ctk.CTkSwitch(
+            opts_frame,
             text="Ocultar ya marcadas con Me gusta",
             variable=self.var_exclude_liked,
             progress_color=ACCENT_PRIMARY,
@@ -360,7 +376,7 @@ class MovieRecommenderApp(ctk.CTk):
             height=32,
         )
         entry_search.pack(side="left", padx=(0, 10), pady=10)
-        entry_search.bind("<KeyRelease>", lambda _: self.refresh_catalog_view())
+        entry_search.bind("<KeyRelease>", self._on_catalog_search_key)
 
         ctk.CTkLabel(
             filter_bar,
@@ -470,11 +486,25 @@ class MovieRecommenderApp(ctk.CTk):
         self.var_actor.set("Cualquiera")
         self.var_country.set("Cualquiera")
         self.var_strict_genre.set(True)
+        self.var_strict_filters.set(False)
         self.var_exclude_liked.set(True)
         self.refresh_recommendations()
 
+    def _on_catalog_search_key(self, _event=None) -> None:
+        if self._search_after_id is not None:
+            self.after_cancel(self._search_after_id)
+        self._search_after_id = self.after(250, self.refresh_catalog_view)
+
     def _handle_toggle_like(self, movie_id: int) -> None:
         self.catalog.toggle_like(movie_id)
+        self.btn_likes_badge.configure(text=self._likes_badge_text())
+        self._update_model_stats_label()
+        self.refresh_recommendations()
+        self.refresh_catalog_view()
+        self.refresh_favorites_view()
+
+    def _handle_toggle_dislike(self, movie_id: int) -> None:
+        self.catalog.toggle_dislike(movie_id)
         self.btn_likes_badge.configure(text=self._likes_badge_text())
         self._update_model_stats_label()
         self.refresh_recommendations()
@@ -498,6 +528,7 @@ class MovieRecommenderApp(ctk.CTk):
 
     def refresh_recommendations(self) -> None:
         """Ejecuta el motor TF-IDF + Similitud del Coseno y renderiza las tarjetas."""
+        self._image_refs["recs"].clear()
         for child in self.scroll_recs.winfo_children():
             child.destroy()
 
@@ -506,6 +537,7 @@ class MovieRecommenderApp(ctk.CTk):
         country = self.var_country.get().strip()
         top_n = int(self.var_top_n.get() or 8)
         strict_genre = bool(self.var_strict_genre.get())
+        strict_filters = bool(self.var_strict_filters.get())
         exclude_liked = bool(self.var_exclude_liked.get())
 
         results = self.recommender.recommend(
@@ -513,8 +545,10 @@ class MovieRecommenderApp(ctk.CTk):
             actor=actor,
             country=country,
             liked_ids=self.catalog.liked_ids,
+            disliked_ids=self.catalog.disliked_ids,
             top_n=top_n,
             strict_genre=strict_genre,
+            strict_filters=strict_filters,
             exclude_liked=exclude_liked,
         )
 
@@ -554,6 +588,7 @@ class MovieRecommenderApp(ctk.CTk):
 
     def refresh_catalog_view(self) -> None:
         """Renderiza el explorador del catálogo completo filtrado por búsqueda."""
+        self._image_refs["catalog"].clear()
         for child in self.scroll_catalog.winfo_children():
             child.destroy()
 
@@ -577,6 +612,7 @@ class MovieRecommenderApp(ctk.CTk):
 
     def refresh_favorites_view(self) -> None:
         """Renderiza las películas marcadas con 'Me gusta' y el resumen de gustos aprendidos."""
+        self._image_refs["favs"].clear()
         for child in self.scroll_favs.winfo_children():
             child.destroy()
 
@@ -632,12 +668,16 @@ class MovieRecommenderApp(ctk.CTk):
     # Componentes Visuales (Tarjetas y Pósters Asíncronos)
     # ------------------------------------------------------------------
     def _attach_poster(
-        self, label: ctk.CTkLabel, movie: Dict[str, Any], size: tuple[int, int]
+        self,
+        label: ctk.CTkLabel,
+        movie: Dict[str, Any],
+        size: tuple[int, int],
+        bucket: str = "recs",
     ) -> None:
         """Asigna póster inmediato desde caché/Pillow y descarga de TMDB en segundo plano si aplica."""
         pil_img = self.tmdb.get_poster_image(movie, size=size, allow_network=False)
         ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=size)
-        self._image_refs.append(ctk_img)
+        self._image_refs.setdefault(bucket, []).append(ctk_img)
         label.configure(image=ctk_img, text="")
 
         if self.tmdb.is_configured and not self.tmdb._cache_path_for(movie).exists():
@@ -646,7 +686,7 @@ class MovieRecommenderApp(ctk.CTk):
                 def _apply() -> None:
                     if label.winfo_exists():
                         new_ctk = ctk.CTkImage(light_image=fetched, dark_image=fetched, size=size)
-                        self._image_refs.append(new_ctk)
+                        self._image_refs.setdefault(bucket, []).append(new_ctk)
                         label.configure(image=new_ctk)
                 self.after(0, _apply)
 
@@ -768,6 +808,18 @@ class MovieRecommenderApp(ctk.CTk):
             command=lambda m_id=mid: self._handle_toggle_like(m_id),
         ).pack(side="left", padx=(0, 6))
 
+        disliked = self.catalog.is_disliked(mid)
+        ctk.CTkButton(
+            btns,
+            text="👎" if not disliked else "👎 Rechazada",
+            fg_color="#7f1d1d" if disliked else "#283044",
+            hover_color="#991b1b" if disliked else "#374151",
+            width=40 if not disliked else 104,
+            height=34,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda m_id=mid: self._handle_toggle_dislike(m_id),
+        ).pack(side="left", padx=(0, 6))
+
         ctk.CTkButton(
             btns,
             text="🔍 Detalles",
@@ -798,7 +850,8 @@ class MovieRecommenderApp(ctk.CTk):
 
         lbl_poster = ctk.CTkLabel(card, text="", width=60, height=90)
         lbl_poster.grid(row=0, column=0, rowspan=2, padx=(12, 12), pady=8)
-        self._attach_poster(lbl_poster, movie, size=(60, 90))
+        bucket = "favs" if parent is self.scroll_favs else "catalog"
+        self._attach_poster(lbl_poster, movie, size=(60, 90), bucket=bucket)
 
         info_top = (
             f"{movie.get('titulo')} ({movie.get('anio')})   ·   "
@@ -868,7 +921,8 @@ class MovieRecommenderApp(ctk.CTk):
 
         lbl_poster = ctk.CTkLabel(body, text="", width=165, height=248)
         lbl_poster.grid(row=0, column=0, rowspan=5, padx=18, pady=18, sticky="n")
-        self._attach_poster(lbl_poster, movie, size=(165, 248))
+        self._image_refs["modal"].clear()
+        self._attach_poster(lbl_poster, movie, size=(165, 248), bucket="modal")
 
         ctk.CTkLabel(
             body,
@@ -1009,6 +1063,7 @@ class MovieRecommenderApp(ctk.CTk):
             frame,
             textvariable=key_var,
             placeholder_text="Pega aquí tu TMDB API Key o Bearer Token...",
+            show="*",
             height=36,
         )
         entry_key.pack(fill="x", padx=18, pady=(0, 8))
@@ -1065,43 +1120,27 @@ class MovieRecommenderApp(ctk.CTk):
         search_row = ctk.CTkFrame(frame, fg_color="transparent")
         search_row.pack(fill="x", padx=18, pady=(0, 8))
         import_query_var = ctk.StringVar(value="")
-        ctk.CTkEntry(
+        entry_tmdb_query = ctk.CTkEntry(
             search_row,
             textvariable=import_query_var,
             placeholder_text="Título de película en TMDB (ej. Gladiator, Blade Runner 2049)...",
             height=34,
-        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        )
+        entry_tmdb_query.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         results_scroll = ctk.CTkScrollableFrame(
             frame, fg_color=BG_MAIN, height=165, corner_radius=8
         )
         results_scroll.pack(fill="both", expand=True, padx=18, pady=(0, 14))
 
-        def _search_tmdb() -> None:
-            for w in results_scroll.winfo_children():
-                w.destroy()
-            if not self.tmdb.is_configured:
-                lbl_status.configure(
-                    text="⚠️ Primero guarda y verifica una API Key válida de TMDB.",
-                    text_color="#fbbf24",
-                )
+        def _render_tmdb_found(found: List[Dict[str, Any]]) -> None:
+            if not dlg.winfo_exists():
                 return
-            q = import_query_var.get().strip()
-            if not q:
-                return
-            lbl_status.configure(text="Buscando en TMDB...", text_color="#93c5fd")
-            dlg.update_idletasks()
-            try:
-                found = self.tmdb.search_movies_on_tmdb(q, max_results=5)
-            except Exception as exc:
-                lbl_status.configure(text=f"Error al consultar TMDB: {exc}", text_color="#f87171")
-                return
-
             lbl_status.configure(
                 text=f"Se encontraron {len(found)} resultado(s) en TMDB.",
                 text_color=BADGE_HIGH,
             )
-            for idx, mdata in enumerate(found):
+            for mdata in found:
                 row = ctk.CTkFrame(results_scroll, fg_color=BG_CARD, corner_radius=8)
                 row.pack(fill="x", padx=4, pady=4)
                 ctk.CTkLabel(
@@ -1132,7 +1171,35 @@ class MovieRecommenderApp(ctk.CTk):
                     command=_import_one,
                 ).pack(side="right", padx=10, pady=6)
 
-        ctk.CTkButton(
+        def _search_tmdb() -> None:
+            for w in results_scroll.winfo_children():
+                w.destroy()
+            if not self.tmdb.is_configured:
+                lbl_status.configure(
+                    text="⚠️ Primero guarda y verifica una API Key válida de TMDB.",
+                    text_color="#fbbf24",
+                )
+                return
+            q = import_query_var.get().strip()
+            if not q:
+                return
+            btn_tmdb_search.configure(state="disabled", text="Buscando...")
+            lbl_status.configure(text="Buscando en TMDB...", text_color="#93c5fd")
+
+            def _worker() -> None:
+                try:
+                    found = self.tmdb.search_movies_on_tmdb(q, max_results=5)
+                    self.after(0, lambda: _render_tmdb_found(found))
+                except Exception as exc:
+                    err_msg = f"Error al consultar TMDB: {exc}"
+                    self.after(0, lambda: lbl_status.configure(text=err_msg, text_color="#f87171") if dlg.winfo_exists() else None)
+                finally:
+                    self.after(0, lambda: btn_tmdb_search.configure(state="normal", text="Buscar en TMDB") if dlg.winfo_exists() else None)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        entry_tmdb_query.bind("<Return>", lambda _: _search_tmdb())
+        btn_tmdb_search = ctk.CTkButton(
             search_row,
             text="Buscar en TMDB",
             width=130,
@@ -1140,7 +1207,8 @@ class MovieRecommenderApp(ctk.CTk):
             fg_color="#334155",
             hover_color="#475569",
             command=_search_tmdb,
-        ).pack(side="right")
+        )
+        btn_tmdb_search.pack(side="right")
 
     def _reload_filter_options(self) -> None:
         """Actualiza las listas desplegables tras importar películas nuevas desde TMDB."""

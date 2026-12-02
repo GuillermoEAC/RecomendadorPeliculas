@@ -97,6 +97,36 @@ class TMDBService:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._memory_cache: Dict[Tuple[int, int, int], Image.Image] = {}
 
+    @staticmethod
+    def _load_font(
+        bold: bool = False, size: int = 24
+    ) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+        """Carga fuentes TrueType disponibles en Windows, Linux o macOS con fallback seguro."""
+        candidates = (
+            [
+                "segoeuib.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+            ]
+            if bold
+            else [
+                "segoeui.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+            ]
+        )
+        for path in candidates:
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:
+            return ImageFont.load_default()
+
     def set_api_key(self, api_key: str) -> None:
         """Actualiza la clave o token de TMDB y limpia caché de memoria para recargar pósters."""
         self.api_key = api_key.strip()
@@ -266,14 +296,9 @@ class TMDBService:
         # Marco decorativo sutil
         draw.rectangle([5, 5, w - 6, h - 6], outline=(255, 255, 255, 45), width=1)
 
-        try:
-            font_title = ImageFont.truetype("segoeui.ttf", max(12, int(w * 0.095)))
-            font_small = ImageFont.truetype("segoeui.ttf", max(10, int(w * 0.072)))
-            font_badge = ImageFont.truetype("segoeuib.ttf", max(10, int(w * 0.075)))
-        except OSError:
-            font_title = ImageFont.load_default()
-            font_small = ImageFont.load_default()
-            font_badge = ImageFont.load_default()
+        font_title = self._load_font(bold=True, size=max(12, int(w * 0.095)))
+        font_small = self._load_font(bold=False, size=max(10, int(w * 0.072)))
+        font_badge = self._load_font(bold=True, size=max(10, int(w * 0.075)))
 
         # Etiqueta superior de género y puntuación
         rating = float(movie.get("puntuacion", 0) or 0)
@@ -350,16 +375,20 @@ class TMDBService:
             tmdb_id = item.get("id")
             if not tmdb_id:
                 continue
-            detail_resp = requests.get(
-                f"{TMDB_BASE_URL}/movie/{tmdb_id}",
-                headers=headers,
-                params={
-                    **base_params,
-                    "language": "es-MX",
-                    "append_to_response": "credits,keywords",
-                },
-                timeout=7,
-            )
+            try:
+                detail_resp = requests.get(
+                    f"{TMDB_BASE_URL}/movie/{tmdb_id}",
+                    headers=headers,
+                    params={
+                        **base_params,
+                        "language": "es-MX",
+                        "append_to_response": "credits,keywords",
+                    },
+                    timeout=7,
+                )
+            except requests.RequestException:
+                continue
+
             if detail_resp.status_code != 200:
                 continue
 
@@ -407,9 +436,10 @@ class TMDBService:
             )
 
             kw_block = d.get("keywords", {})
+            raw_kw = kw_block.get("keywords") or kw_block.get("results") or []
             kw_list = [
                 k.get("name", "")
-                for k in (kw_block.get("keywords") or [])[:8]
+                for k in raw_kw[:8]
                 if k.get("name")
             ]
 
